@@ -7,7 +7,7 @@ from datetime import datetime, timedelta
 
 # 系统配置参数
 DURATION = 300  # 运行时长（秒）
-INITIAL_PRICE = 28000  # 初始价格
+INITIAL_PRICE = 8368.2  # 根据示例数据修改初始价格
 
 
 class RealTimeHSISimulator:
@@ -30,9 +30,9 @@ class RealTimeHSISimulator:
         self.axs[1].set_ylabel('Slope')
         self.slope_line, = self.axs[1].plot([], [], 'g-')
 
-        # 趋势参数配置
+        # 趋势参数配置（根据示例中的0.6%调整基础趋势）
         self.trend_params = {
-            'upward': {'base_trend': 0.8, 'noise_scale': 2.5},
+            'upward': {'base_trend': 0.6, 'noise_scale': 2.5},  # 修改基础趋势参数
             'downward': {'base_trend': -1.2, 'noise_scale': 3.0},
             'fluctuating': {'base_trend': 0.1, 'noise_scale': 5.0}
         }
@@ -53,11 +53,10 @@ class RealTimeHSISimulator:
         x = np.arange(len(self.data))
         y = [d[1] for d in self.data]
         X = sm.add_constant(x)
-        return sm.OLS(y, X).fit()  # 返回完整模型
+        return sm.OLS(y, X).fit()
 
     def _update_plot(self, frame):
-        """动态更新图表"""
-        # 生成新数据点
+        """动态更新图表并输出趋势和斜率"""
         elapsed = (datetime.now() - self.start_time).seconds
         if elapsed >= DURATION:
             plt.close()
@@ -68,28 +67,28 @@ class RealTimeHSISimulator:
         self.current_time += timedelta(seconds=1)
         self.data.append((self.current_time, price))
 
-        # 计算回归模型
+        # 计算并输出趋势和斜率
         if t >= 1:
-            model = self._compute_regression()  # 获取完整模型
-            self.slopes.append(model.params[1])  # 存储斜率
+            model = self._compute_regression()
+            slope = model.params[1]
+            trend = 'upward' if slope > 0 else 'downward'
+            print(f"Current Trend: {trend}, Current Slope: {slope:.4f}")  # 实时输出结果
+            self.slopes.append(slope)
 
-        # 更新价格图表
+        # 更新图表元素
         times = [d[0] for d in self.data]
         prices = [d[1] for d in self.data]
-        self.price_line.set_data(times, prices)
 
-        # 更新回归线（仅当有足够数据时）
+        self.price_line.set_data(times, prices)
         if t >= 1:
             x = np.arange(len(self.data))
-            regression = model.params[0] + model.params[1] * x  # 使用模型参数
+            regression = model.predict(sm.add_constant(x))
             self.regression_line.set_data(times, regression)
 
-        # 更新斜率图表
         if len(self.slopes) > 0:
-            slope_times = [d[0] for d in self.data[1:]]  # 斜率从第二个点开始
-            self.slope_line.set_data(slope_times, self.slopes)
+            self.slope_line.set_data(times[1:], self.slopes)
 
-        # 调整坐标轴范围
+        # 自动调整坐标轴
         for ax in self.axs:
             ax.relim()
             ax.autoscale_view()
@@ -102,12 +101,11 @@ class RealTimeHSISimulator:
         plt.show()
 
 
-# 运行测试案例（修复后）
 def run_simulation(mode='upward'):
-    print(f"Starting {mode} trend simulation...")
+    print(f"Starting {mode} trend simulation with initial price {INITIAL_PRICE}...")
     simulator = RealTimeHSISimulator(mode)
     simulator.run()
 
 
 if __name__ == "__main__":
-    run_simulation('upward')  # 测试波动上升趋势
+    run_simulation('upward')

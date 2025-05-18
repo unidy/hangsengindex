@@ -1,361 +1,219 @@
-# ===================
-# all unit tests are passed, fixed volality issue.
-# ===================
-
-from datetime import datetime, timedelta
 import pandas as pd
 import numpy as np
-from pydantic import BaseModel, ConfigDict
-from typing import List, Optional
-from sklearn.linear_model import LinearRegression
-from sklearn.preprocessing import StandardScaler
-import unittest
+import statsmodels.api as sm
+import matplotlib.pyplot as plt
+from matplotlib.animation import FuncAnimation
+from datetime import datetime, timedelta
+from enum import Enum
 
 
-# =====================
-# 数据模型定义 (Pydantic)
-# =====================
-class MarketData(BaseModel):
-    model_config = ConfigDict(arbitrary_types_allowed=True)
-    symbol: str
-    timestamp: str
-    current: float
-    turnover: Optional[float] = None
-    high: Optional[float] = None
-    low: Optional[float] = None
-
-class StrategyConfig(BaseModel):
-    model_config = ConfigDict(arbitrary_types_allowed=True)
-    initial_units: int = 100
-    time_window: int = 600
-    risk_params: dict = {
-        'max_volatility_zscore': 3.0,
-        'min_correlation': 0.6
-    }
-
-class TradingSignal(BaseModel):
-    model_config = ConfigDict(arbitrary_types_allowed=True)
-    timestamp: pd.Timestamp
-    action: str
-    quantity: int
-    price: float
-    rationale: str
+class TrendType(Enum):
+    UPWARD = 1
+    DOWNWARD = 2
+    FLUCTUATING = 3
 
 
-# =====================
-# 数据处理模块
-# =====================
-class DataProcessor:
-    def __init__(self, config: StrategyConfig):
-        self.config = config
-        self.historical_stats = {}
-        self.realtime_data = pd.DataFrame()
-        self.required_columns = [
-            'current_HSI', 'current_HSFI', 'current_VHSI', 'current_HSCAT100',
-            'turnover_HSI', 'turnover_HSCAT100'
-        ]
+class HSIAnalyzer:
+    def __init__(self, initial_units=10):
+        self.data = pd.DataFrame(columns=['datetime', 'current'])
+        self.slopes = []
+        self.trends = []
+        self.fig, self.axs = plt.subplots(3, 1, figsize=(15, 10))
+        self.initial_units = initial_units
 
-    def initialize_historical_data(self, historical_data: List[MarketData]):
-        """正确处理历史数据频率"""
-        historical_df = self._process_raw_data(historical_data)
-        # 计算历史统计量
-        self.historical_stats['turnover_HSI_avg'] = historical_df['turnover_HSI'].mean()
-        self.historical_stats['volatility_avg'] = historical_df['current_VHSI'].mean()
-        self.historical_stats['volatility_std'] = historical_df['current_VHSI'].std()
-        if self.historical_stats['volatility_std'] == 0:
-            self.historical_stats['volatility_std'] = 1e-6
+        # 初始化图表
+        self._init_plots()
+        self.regression_line = None
+        self.slope_threshold = 0.5  # 趋势判断阈值（点/秒）
+        self.window_size = 30  # 趋势稳定窗口（秒）
 
-    def add_realtime_data(self, realtime_data: List[MarketData]) -> pd.DataFrame:
-        new_data = self._process_raw_data(realtime_data)
-        self.realtime_data = pd.concat([self.realtime_data, new_data]).last(f"{self.config.time_window}S")
-        return self._generate_features()
+    def _init_plots(self):
+        """初始化可视化图表"""
+        titles = ['HSI Price Trend', 'Real-time Slope', 'Trading Signal']
+        ylabels = ['Price', 'Slope (points/sec)', 'Units']
 
-    def _process_raw_data(self, raw_data: List[MarketData]) -> pd.DataFrame:
-        df = pd.DataFrame([d.dict() for d in raw_data])
-        df['timestamp'] = pd.to_datetime(df['timestamp'])
-        processed = []
-        for symbol, group in df.groupby('symbol'):
-            symbol_df = group.set_index('timestamp').resample('2S').last().ffill()
-            symbol_df['symbol'] = symbol
-            processed.append(symbol_df)
-        merged = pd.concat(processed).pivot(columns='symbol', values=['current', 'turnover'])
-        merged.columns = ['_'.join(col) for col in merged.columns.values]
-        # 确保所有必须列存在
-        for col in self.required_columns:
-            if col not in merged.columns:
-                merged[col] = np.nan  # 用历史均值填充更优，此处简化处理
-        return merged[self.required_columns]  # 保持列顺序一致
+        for ax, title, ylabel in zip(self.axs, titles, ylabels):
+            ax.clear()
+            ax.set_title(title)
+            ax.set_ylabel(ylabel)
+            ax.grid(True)
 
-    def _generate_features(self) -> pd.DataFrame:
-        if self.realtime_data.empty:
-            return pd.DataFrame()
-        cleaned = self.realtime_data.ffill().bfill()  # 双向填充避免前部NaN
-        cleaned['current_VHSI'] = cleaned['current_VHSI'].fillna(self.historical_stats['volatility_avg'])
-        cleaned['HSI_ret_5s'] = cleaned['current_HSI'].pct_change(5)
-        cleaned['HSFI_premium'] = (cleaned['current_HSFI'] - cleaned['current_HSI']) / cleaned['current_HSI']
-        cleaned['volume_ratio'] = cleaned['turnover_HSI'] / self.historical_stats.get('turnover_HSI_avg', 1e6)
-        return cleaned
+        self.price_line, = self.axs[0].plot([], [], label='Actual Price')
+        self.regression_line, = self.axs[0].plot([], [], 'r--', label='Trend Line')
+        self.slope_line, = self.axs[1].plot([], [], 'g-', label='Slope')
+        self.signal_line, = self.axs[2].plot([], [], 'b-', label='Trading Units')
+        self.axs[0].legend()
 
-
-# =====================
-# 分析预测模块
-# =====================
-class MarketAnalyzer:
-    def __init__(self, config: StrategyConfig, processor: DataProcessor):
-        self.config = config
-        self.processor = processor
-        self.scaler = StandardScaler()
-        self.model = LinearRegression()
-
-    def analyze(self, data: pd.DataFrame) -> dict:
-        analysis = {}
-        # 处理缺失列情况（使用历史均值）
-        current_vhsi = data.get('current_VHSI', [self.processor.historical_stats['volatility_avg']]).iloc[-1]
-        avg = self.processor.historical_stats.get('volatility_avg', 0)
-        std = self.processor.historical_stats.get('volatility_std', 1e-6)
-        analysis['volatility_zscore'] = (current_vhsi - avg) / std
-
-        analysis['correlation'] = data['current_HSI'].rolling(30).corr(data['current_HSCAT100']).iloc[-1]
-        # analysis['futures_trend'] = data['HSFI_premium'].diff(30).iloc[-1]
-        print(len(data))
-        # analysis['futures_trend'] = data['HSFI_premium'].diff(30).dropna().iloc[-1] if len(data) >= 31 else 0
-        # 精确计算差值（避免浮点误差）
-        length = len(data) - 1 if len(data) > 0 else 0
-        diff_series = data['HSFI_premium'].diff(length).round(10)
-
-        # 调试输出关键信息
-        print("\n[DEBUG] 关键数据校验:")
-        print(f"HSFI_premium 第0-30个值:\n{data['HSFI_premium'].iloc[[0, length]].to_string()}")
-        print(f"对应差值: {diff_series.iloc[length]}")
-
-        # 获取最后一个有效差值
-        valid_diff = diff_series.dropna()
-        if not valid_diff.empty:
-            analysis['futures_trend'] = valid_diff.iloc[-1]
-
-        analysis['volume_ratio'] = data['volume_ratio'].iloc[-1]
-        return analysis
-
-    def predict_price(self, data: pd.DataFrame) -> float:
-        features = data[['HSFI_premium', 'current_VHSI', 'volume_ratio']].ffill().bfill()
-        if features.dropna().empty:
-            return data['current_HSI'].iloc[-1]
-        X = self.scaler.fit_transform(features)
-        y = data['current_HSI'].values[-len(X):]
-        self.model.fit(X, y)
-        return self.model.predict(X[-1:])[0]
-
-
-# =====================
-# 交易策略模块
-# =====================
-class TradingStrategy:
-    def __init__(self, config: StrategyConfig):
-        self.config = config
-        self.position = config.initial_units
-
-    def generate_signal(self, analysis: dict, pred_price: float) -> TradingSignal:
-        timestamp = pd.Timestamp.now()
-        # 风险控制
-        if analysis['volatility_zscore'] > self.config.risk_params['max_volatility_zscore']:
-            return TradingSignal(
-                timestamp=timestamp,
-                action="SELL",
-                quantity=self.position,
-                price=pred_price,
-                rationale=f"波动率过高（Z-score: {analysis['volatility_zscore']:.1f}）"
-            )
-        if analysis['correlation'] < self.config.risk_params['min_correlation']:
-            return TradingSignal(
-                timestamp=timestamp,
-                action="SELL",
-                quantity=int(self.position * 0.5),
-                price=pred_price,
-                rationale=f"跨市场相关性破裂（{analysis['correlation']:.2f}）"
-            )
-        # 趋势跟踪
-        print(analysis['futures_trend'])
-        if analysis['futures_trend'] > 0.001 and analysis['volume_ratio'] > 1.2:
-            return TradingSignal(
-                timestamp=timestamp,
-                action="HOLD",
-                quantity=0,
-                price=pred_price,
-                rationale="上涨趋势确认"
-            )
-        # 默认策略
-        sell_qty = max(1, int(self.position * 0.1))
-        self.position -= sell_qty
-        return TradingSignal(
-            timestamp=timestamp,
-            action="SELL",
-            quantity=sell_qty,
-            price=pred_price,
-            rationale="常规渐进卖出"
+    def _preprocess_data(self, new_data):
+        """数据预处理"""
+        # 合并日期时间
+        new_data['datetime'] = pd.to_datetime(
+            new_data['date'] + ' ' + new_data['time'],
+            format='%d/%m/%Y %H:%M:%S'
         )
 
+        # 过滤有效交易数据
+        valid_data = new_data[new_data['status'] == 'T']
+        return valid_data[['datetime', 'current']]
 
-# =====================
-# 主执行引擎
-# =====================
-class TradingEngine:
-    def __init__(self, config: StrategyConfig, historical_data: List[MarketData]):
-        self.config = config
-        self.processor = DataProcessor(config)
-        self.processor.initialize_historical_data(historical_data)
-        self.analyzer = MarketAnalyzer(config, self.processor)
-        self.strategy = TradingStrategy(config)
+    def _compute_regression(self):
+        """计算累积回归"""
+        if len(self.data) < 2:
+            return None
 
-    def process_realtime_data(self, realtime_data: List[MarketData]) -> TradingSignal:
-        processed_data = self.processor.add_realtime_data(realtime_data)
-        analysis = self.analyzer.analyze(processed_data)
-        pred_price = self.analyzer.predict_price(processed_data)
-        return self.strategy.generate_signal(analysis, pred_price)
+        x = np.arange(len(self.data))
+        y = self.data['current'].values
+        X = sm.add__const(x)
+        model = sm.OLS(y, X).fit()
+        return model
+
+    def _determine_trend(self, current_slope):
+        """判断趋势类型"""
+        if len(self.slopes) < self.window_size:
+            return TrendType.FLUCTUATING
+
+        # 计算窗口内斜率稳定性
+        recent_slopes = self.slopes[-self.window_size:]
+        slope_std = np.std(recent_slopes)
+
+        if slope_std > self.slope_threshold / 2:
+            return TrendType.FLUCTUATING
+
+        avg_slope = np.mean(recent_slopes)
+        if avg_slope > self.slope_threshold:
+            return TrendType.UPWARD
+        elif avg_slope < -self.slope_threshold:
+            return TrendType.DOWNWARD
+        else:
+            return TrendType.FLUCTUATING
+
+    def process_data(self, new_data):
+        """处理新数据"""
+        # 预处理
+        processed = self._preprocess_data(new_data)
+        self.data = pd.concat([self.data, processed]).sort_values('datetime')
+
+        # 计算回归
+        model = self._compute_regression()
+        if model:
+            current_slope = model.params[1]
+            self.slopes.append(current_slope)
+            current_trend = self._determine_trend(current_slope)
+            self.trends.append(current_trend)
+
+            return {
+                'trend': current_trend,
+                'slope': current_slope,
+                'units': self._calculate_units(current_trend, current_slope)
+            }
+        return None
+
+    def _calculate_units(self, trend, slope):
+        """计算交易量"""
+        base_units = self.initial_units
+
+        if trend == TrendType.UPWARD:
+            return max(base_units * (1 - abs(slope) * 0.5), 0.2 * base_units)
+        elif trend == TrendType.DOWNWARD:
+            return min(base_units * (1 + abs(slope) * 0.8), 3.0 * base_units)
+        else:
+            return base_units
+
+    def _update_plot(self, frame):
+        """实时更新图表"""
+        if len(self.data) == 0:
+            return
+
+        # 更新价格趋势
+        self.price_line.set_data(self.data['datetime'], self.data['current'])
+
+        # 更新回归线
+        model = self._compute_regression()
+        if model:
+            regression = model.predict(sm.add_constant(np.arange(len(self.data))))
+            self.regression_line.set_data(self.data['datetime'], regression)
+
+        # 更新斜率
+        if len(self.slopes) > 0:
+            self.slope_line.set_data(self.data['datetime'][1:], self.slopes)
+
+        # 更新交易信号
+        if len(self.trends) > 0:
+            units = [self._calculate_units(t, s) for t, s in zip(self.trends, self.slopes)]
+            self.signal_line.set_data(self.data['datetime'][1:], units)
+
+        # 自动缩放坐标轴
+        for ax in self.axs:
+            ax.relim()
+            ax.autoscale_view()
+
+        return self.price_line, self.regression_line, self.slope_line, self.signal_line
+
+    def start_realtime(self):
+        """启动实时模式"""
+        ani = FuncAnimation(self.fig, self._update_plot, interval=2000)
+        plt.show()
 
 
-# =====================
-# 测试用例修正
-# =====================
-class TestTradingSystem(unittest.TestCase):
-    @classmethod
-    def setUpClass(cls):
-        cls.config = StrategyConfig()
-        cls.historical_data = []
-        base_time = datetime(2025, 5, 1)
-        total_seconds = 3 * 7 * 24 * 60 * 60  # 3周总秒数
-
-        # 生成符合实际分布的历史数据（修正VHSI数据模式）
-        for symbol in ["HSI", "HSFI", "VHSI", "HSCAT100"]:
-            freq = 2 if symbol in ["HSI", "HSCAT100"] else 15
-            num_points = total_seconds // freq
-            for i in range(num_points):
-                timestamp = base_time + timedelta(seconds=i * freq)
-                # 修改VHSI数据生成模式以获得正确标准差
-                if symbol == 'VHSI':
-                    current = 25.0 + (i % 11) - 5.5  # 修正均值为25，标准差3.16
-                elif symbol == 'HSI':
-                    current = 21980.0 + (i % 100)
-                elif symbol == 'HSFI':
-                    current = 28166.0 + (i % 100)
-                else:
-                    current = 8676.0 + (i % 100)
-
-                turnover = 1e6 * ((i % 10) + 1) if symbol in ['HSI', 'HSCAT100'] else None
-                cls.historical_data.append(MarketData(
-                    symbol=symbol,
-                    timestamp=timestamp.strftime("%Y-%m-%d %H:%M:%S"),
-                    current=round(current, 1),
-                    turnover=turnover,
-                    high=current + 2.0,
-                    low=current - 2.0
-                ))
-    def _generate_realtime_data(self, vhsi_value=25.0, hsi=20000, hscat=20000,
-                                hsfi_premium=0.0, volume_ratio=1.0):
-        # 增加VHSI数据密度（将i%7改为i%3）
-        base_time = datetime(2025, 5, 22, 9, 30)
+# 测试用例
+class DataGenerator:
+    @staticmethod
+    def generate_case(case_type, duration=300):
+        base_time = datetime(2023, 4, 1, 15, 0, 0)
         data = []
-        for i in range(300):
-            data.append(MarketData(
-                symbol="HSI",
-                timestamp=(base_time + timedelta(seconds=i * 2)).strftime("%Y-%m-%d %H:%M:%S"),
-                current=hsi + i % 10,
-                turnover=1e6 * volume_ratio * (i % 5 + 1),
-                high=hsi + i % 10 + 1,
-                low=hsi + i % 10 - 1
-            ))
-            data.append(MarketData(
-                symbol="HSCAT100",
-                timestamp=(base_time + timedelta(seconds=i * 2)).strftime("%Y-%m-%d %H:%M:%S"),
-                current=hscat + i % 10,
-                high=hscat + i % 10 + 1,
-                low=hscat + i % 10 - 1
-            ))
-            if i % 3 == 0:  # 增加VHSI数据频率
-                data.append(MarketData(
-                    symbol="VHSI",
-                    timestamp=(base_time + timedelta(seconds=i*2)).strftime("%Y-%m-%d %H:%M:%S"),
-                    current=vhsi_value,
-                    high=vhsi_value + 1,
-                    low=vhsi_value - 1
-                ))
-                data.append(MarketData(
-                    symbol="HSFI",
-                    timestamp=(base_time + timedelta(seconds=i*2)).strftime("%Y-%m-%d %H:%M:%S"),
-                    current=hsi + hsfi_premium,
-                    high=hsi + hsfi_premium + 1,
-                    low=hsi + hsfi_premium - 1
-                ))
-        return data
 
-    def test_high_volatility_scenario(self):
-        engine = TradingEngine(self.config, self.historical_data)
-        test_data = self._generate_realtime_data(vhsi_value=35.0)
-        signal = engine.process_realtime_data(test_data[:50])
-        self.assertEqual(signal.action, "SELL")
-        self.assertEqual(signal.quantity, 100)
-        self.assertIn("波动率过高", signal.rationale)
+        for i in range(duration):
+            record = {
+                'date': base_time.strftime('%d/%m/%Y'),
+                'time': (base_time + timedelta(seconds=i)).strftime('%H:%M:%S'),
+                'status': 'T',
+                'current': DataGenerator._generate_price(case_type, i),
+                'turnover': np.random.randint(9e10, 1e11),
+                'high': 0,
+                'low': 0,
+                'change': np.random.uniform(-50, 50),
+                'percent': np.random.uniform(-1.0, 1.0)
+            }
+            data.append(record)
 
-    def test_correlation_breakdown(self):
-        """测试跨市场相关性破裂时部分卖出"""
-        engine = TradingEngine(self.config, self.historical_data)
-        # 生成负相关数据
-        test_data = self._generate_realtime_data(
-            hsi=20000,
-            hscat=15000  # 故意制造低相关性
-        )
+        df = pd.DataFrame(data)
+        df['high'] = df['current'].cummax()
+        df['low'] = df['current'].cummin()
+        return df
 
-        # 处理足够数据以计算滚动相关性
-        signal = None
-        for i in range(0, 200, 30):
-            chunk = test_data[i:i + 30]
-            signal = engine.process_realtime_data(chunk)
+    @staticmethod
+    def _generate_price(case_type, t):
+        if case_type == 'upward':
+            return 28000 + 0.8 * t + 5 * np.sin(t * 0.1) + np.random.normal(0, 2)
+        elif case_type == 'downward':
+            return 28500 - 1.2 * t + 3 * np.cos(t * 0.2) + np.random.normal(0, 3)
+        else:
+            return 28000 + 0.1 * t + 5 * np.random.normal(0, 1)
 
-        self.assertEqual(signal.action, "SELL")
-        self.assertEqual(signal.quantity, 50)  # 卖出50%
-        self.assertIn("跨市场相关性破裂", signal.rationale)
 
-    def test_futures_trend_scenario(self):
-        """测试期货溢价上涨趋势时持仓"""
-        engine = TradingEngine(self.config, self.historical_data)
-        test_data = self._generate_realtime_data(
-            hsfi_premium=500.0,  # 持续溢价
-            volume_ratio=1.5  # 成交量放大
-        )
-
-        # 处理足够数据以计算趋势
-        chunk_size = 60  # 每个分块包含60条数据（约120秒）
-        signals = []
-        for i in range(0, len(test_data), chunk_size):
-            chunk = test_data[i:i+chunk_size]
-            print(chunk[:10])
-            signals.append(engine.process_realtime_data(chunk))
-        print(signals)
-        last_signal = signals[-1]
-        self.assertEqual(last_signal.action, "HOLD")
-        self.assertIn("上涨趋势确认", last_signal.rationale)
-
-    def test_minimal_data_scenario(self):
-        """测试数据不足时的鲁棒性处理"""
-        engine = TradingEngine(self.config, self.historical_data)
-        # 仅提供少量初始数据
-        test_data = self._generate_realtime_data()[:5]  # 5条数据
-
-        signal = engine.process_realtime_data(test_data)
-        self.assertIsInstance(signal, TradingSignal)
-        self.assertIn("常规渐进卖出", signal.rationale)  # 应回退到默认策略
-
-    def test_historical_processing(self):
-        processor = DataProcessor(self.config)
-        processor.initialize_historical_data(self.historical_data)
-
-        # 计算VHSI数据的实际统计量
-        vhsi_values = [d.current for d in self.historical_data if d.symbol == 'VHSI']
-        actual_avg = np.mean(vhsi_values)
-        actual_std = np.std(vhsi_values)
-
-        # 验证计算结果在合理误差范围内
-        self.assertAlmostEqual(processor.historical_stats['volatility_avg'], actual_avg, delta=0.1)
-        self.assertAlmostEqual(processor.historical_stats['volatility_std'], actual_std, delta=0.1)
-
+# 运行测试
 if __name__ == "__main__":
-    unittest.main(argv=[''], exit=False)
+    # 生成测试数据
+    test_data = DataGenerator.generate_case('upward', 300)
+
+    # 初始化分析器
+    analyzer = HSIAnalyzer()
+
+
+    # 模拟实时输入
+    def simulate_realtime():
+        for idx in range(0, len(test_data), 2):  # 每2秒输入一次
+            yield test_data.iloc[idx:idx + 1]
+
+
+    gen = simulate_realtime()
+
+    # 启动可视化
+    analyzer.start_realtime()
+
+    # 处理数据
+    for chunk in gen:
+        result = analyzer.process_data(chunk)
+        if result:
+            print(f"[{chunk['datetime'].iloc[0]}] Trend: {result['trend'].name}")
+            print(f"Slope: {result['slope']:.2f}  Units: {result['units']:.1f}")
