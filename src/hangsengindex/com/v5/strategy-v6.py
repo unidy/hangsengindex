@@ -198,6 +198,10 @@ class TestTradingSystem(unittest.TestCase):
         base_time = datetime(2025, 5, 1)
         total_seconds = 3 * 7 * 24 * 60 * 60  # 3周总秒数
 
+        hsi_data = []
+        hsfi_data = []
+        vhsi_data = []
+        hscat100_data = []
         # 生成符合实际分布的历史数据（修正VHSI数据模式）
         for symbol in ["HSI", "HSFI", "VHSI", "HSCAT100"]:
             freq = 2 if symbol in ["HSI", "HSCAT100"] else 15
@@ -215,14 +219,23 @@ class TestTradingSystem(unittest.TestCase):
                     current = 8676.0 + (i % 100)
 
                 turnover = 1e6 * ((i % 10) + 1)
-                cls.historical_data.append(MarketData(
+                market_data = MarketData(
                     symbol=symbol,
                     timestamp=timestamp.strftime("%Y-%m-%d %H:%M:%S"),
                     current=round(current, 1),  # 保持小数点精度
                     turnover=turnover if symbol in ['HSI', 'HSCAT100'] else None,
                     high=current + 2.0,
                     low=current - 2.0
-                ))
+                )
+                if symbol == 'VHSI':
+                    vhsi_data.append(market_data)
+                elif symbol == 'HSI':
+                    hsi_data.append(market_data)
+                elif symbol == 'HSFI':
+                    hsfi_data.append(market_data)
+                else:  # HSCAT100
+                    hscat100_data.append(market_data)
+        cls.historical_data = hsi_data + hsfi_data + vhsi_data + hscat100_data
 
     def _generate_realtime_data(self, vhsi_value=25.0, hsi=20000, hscat=20000,
                                 hsfi_premium=0.0, volume_ratio=1.0):
@@ -280,88 +293,27 @@ class TestTradingSystem(unittest.TestCase):
         self.assertAlmostEqual(processor.historical_stats['volatility_avg'], actual_avg, delta=0.1)
         self.assertAlmostEqual(processor.historical_stats['volatility_std'], actual_std, delta=0.1)
 
-#     def test_normal_operation(self):
-#         """测试正常市场条件下的渐进卖出"""
-#         engine = TradingEngine(self.config, self.base_historical_data)
-#         test_data = self._generate_realtime_data(
-#             vhsi_value=25.0,  # 正常波动率
-#             hsi=20000,
-#             hscat=20000,  # 完全相关
-#             hsfi_premium=0.0,
-#             volume_ratio=1.0
-#         )
-#
-#         signals = []
-#         for i in range(0, len(test_data), 50):  # 分批处理
-#             chunk = test_data[i:i + 50]
-#             signal = engine.process_realtime_data(chunk)
-#             signals.append(signal)
-#
-#         # 验证最后10个信号
-#         last_actions = [s.action for s in signals[-10:]]
-#         self.assertIn("SELL", last_actions)
-#         self.assertTrue(any("常规渐进卖出" in s.rationale for s in signals))
-#
-#     def test_high_volatility_scenario(self):
-#         """测试波动率超过阈值时全仓卖出"""
-#         engine = TradingEngine(self.config, self.base_historical_data)
-#         test_data = self._generate_realtime_data(
-#             vhsi_value=35.0,  # Z-score = (35-25)/3.16 ≈ 3.16 > 3.0
-#             hsi=20000,
-#             hscat=20000
-#         )
-#
-#         # 处理前30秒数据即应触发
-#         signal = engine.process_realtime_data(test_data[:50])
-#         self.assertEqual(signal.action, "SELL")
-#         self.assertEqual(signal.quantity, 100)
-#         self.assertIn("波动率过高", signal.rationale)
-#
-#     def test_correlation_breakdown(self):
-#         """测试跨市场相关性破裂时部分卖出"""
-#         engine = TradingEngine(self.config, self.base_historical_data)
-#         # 生成负相关数据
-#         test_data = self._generate_realtime_data(
-#             hsi=20000,
-#             hscat=15000  # 故意制造低相关性
-#         )
-#
-#         # 处理足够数据以计算滚动相关性
-#         signal = None
-#         for i in range(0, 300, 30):
-#             chunk = test_data[i:i + 30]
-#             signal = engine.process_realtime_data(chunk)
-#
-#         self.assertEqual(signal.action, "SELL")
-#         self.assertEqual(signal.quantity, 50)  # 卖出50%
-#         self.assertIn("跨市场相关性破裂", signal.rationale)
-#
-#     def test_futures_trend_scenario(self):
-#         """测试期货溢价上涨趋势时持仓"""
-#         engine = TradingEngine(self.config, self.base_historical_data)
-#         test_data = self._generate_realtime_data(
-#             hsfi_premium=50.0,  # 持续溢价
-#             volume_ratio=1.5  # 成交量放大
-#         )
-#
-#         # 处理足够数据以计算趋势
-#         signals = []
-#         for i in range(0, 200, 30):
-#             chunk = test_data[i:i + 30]
-#             signals.append(engine.process_realtime_data(chunk))
-#
-#         last_signal = signals[-1]
-#         self.assertEqual(last_signal.action, "HOLD")
-#         self.assertIn("上涨趋势确认", last_signal.rationale)
-#
-#     def test_minimal_data_scenario(self):
-#         """测试数据不足时的鲁棒性处理"""
-#         engine = TradingEngine(self.config, self.base_historical_data)
-#         # 仅提供少量初始数据
-#         test_data = self._generate_realtime_data()[:5]  # 5条数据
-#
-#         signal = engine.process_realtime_data(test_data)
-#         self.assertIsInstance(signal, TradingSignal)
-#         self.assertIn("常规渐进卖出", signal.rationale)  # 应回退到默认策略
+    def test_normal_operation(self):
+        """测试正常市场条件下的渐进卖出"""
+        engine = TradingEngine(self.config, self.historical_data)
+        test_data = self._generate_realtime_data(
+            vhsi_value=25.0,  # 正常波动率
+            hsi=20000,
+            hscat=20000,  # 完全相关
+            hsfi_premium=0.0,
+            volume_ratio=1.0
+        )
+
+        signals = []
+        for i in range(0, len(test_data), 50):  # 分批处理
+            chunk = test_data[i:i + 50]
+            signal = engine.process_realtime_data(chunk)
+            signals.append(signal)
+
+        # 验证最后10个信号
+        last_actions = [s.action for s in signals[-10:]]
+        self.assertIn("SELL", last_actions)
+        self.assertTrue(any("常规渐进卖出" in s.rationale for s in signals))
+
 if __name__ == "__main__":
     unittest.main(argv=[''], exit=False)
