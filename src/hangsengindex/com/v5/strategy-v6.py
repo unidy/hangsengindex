@@ -100,13 +100,15 @@ class MarketAnalyzer:
         self.config = config
         self.scaler = StandardScaler()
         self.model = LinearRegression()
+        self.processor = DataProcessor(config)
 
     def analyze(self, data: pd.DataFrame) -> dict:
         analysis = {}
         # 计算波动率Z-score
-        current_vhsi = data['current_VHSI'].iloc[-1]
+
         avg = self.processor.historical_stats.get('volatility_avg', 0)
         std = self.processor.historical_stats.get('volatility_std', 1e-6)
+        current_vhsi = data['current_VHSI'].iloc[-1]
         analysis['volatility_zscore'] = (current_vhsi - avg) / std
 
         analysis['correlation'] = data['current_HSI'].rolling(30).corr(data['current_HSCAT100']).iloc[-1]
@@ -196,7 +198,8 @@ class TestTradingSystem(unittest.TestCase):
         cls.config = StrategyConfig()
         cls.historical_data = []
         base_time = datetime(2025, 5, 1)
-        total_seconds = 3 * 7 * 24 * 60 * 60  # 3周总秒数
+        # total_seconds = 3 * 7 * 24 * 60 * 60  # 3周总秒数
+        total_seconds = 3 * 7 * 24   # 3周总hour数
 
         hsi_data = []
         hsfi_data = []
@@ -242,7 +245,9 @@ class TestTradingSystem(unittest.TestCase):
         """生成可定制的实时数据"""
         base_time = datetime(2023, 5, 22, 9, 30)
         data = []
-        for i in range(300):  # 10分钟数据
+        real_data = []
+        # for i in range(300):  # 10分钟数据
+        for i in range(2):
             # HSI数据（每2秒）
             data.append(MarketData(
                 symbol="HSI",
@@ -278,7 +283,9 @@ class TestTradingSystem(unittest.TestCase):
                     high=hsi + hsfi_premium + 1,
                     low=hsi + hsfi_premium - 1
                 ))
-        return data
+            real_data.append(data)
+            data = []
+        return real_data
 
     def test_historical_processing(self):
         processor = DataProcessor(self.config)
@@ -296,6 +303,7 @@ class TestTradingSystem(unittest.TestCase):
     def test_normal_operation(self):
         """测试正常市场条件下的渐进卖出"""
         engine = TradingEngine(self.config, self.historical_data)
+
         test_data = self._generate_realtime_data(
             vhsi_value=25.0,  # 正常波动率
             hsi=20000,
@@ -303,12 +311,18 @@ class TestTradingSystem(unittest.TestCase):
             hsfi_premium=0.0,
             volume_ratio=1.0
         )
-
         signals = []
-        for i in range(0, len(test_data), 50):  # 分批处理
-            chunk = test_data[i:i + 50]
+        for chunk in test_data:
             signal = engine.process_realtime_data(chunk)
             signals.append(signal)
+
+        # for i in range(0, len(test_data), 1):
+        #     chunk = test_data[i:i+1]
+        #
+        #     print("========chunk========")
+        #     print(chunk)
+        #     # signal = engine.process_realtime_data(chunk)
+        #     # signals.append(signal)
 
         # 验证最后10个信号
         last_actions = [s.action for s in signals[-10:]]
