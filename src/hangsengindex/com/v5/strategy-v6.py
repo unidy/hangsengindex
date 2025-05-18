@@ -30,6 +30,7 @@ class StrategyConfig(BaseModel):
     initial_units: int = 100
     time_window: int = 600
     risk_params: dict = {
+        'default_value': 2.0,
         'max_volatility_zscore': 3.0,  # 修改为Z-score阈值
         'min_correlation': 0.6
     }
@@ -78,14 +79,28 @@ class DataProcessor:
             symbol_df = group.set_index('timestamp').resample(freq).last().ffill()
             symbol_df['symbol'] = symbol
             processed.append(symbol_df)
+        if not processed:
+            return pd.DataFrame()
         merged = pd.concat(processed).pivot(columns='symbol', values=['current', 'turnover'])
         merged.columns = ['_'.join(col) for col in merged.columns.values]
+        # 确保所有必要的列存在
+        required_columns = [
+            'current_HSI', 'current_HSFI', 'current_VHSI', 'current_HSCAT100',
+            'turnover_HSI', 'turnover_HSCAT100'
+        ]
+        for col in required_columns:
+            if col not in merged.columns:
+                merged[col] = np.nan
         return merged
+        # merged = pd.concat(processed).pivot(columns='symbol', values=['current', 'turnover'])
+        # merged.columns = ['_'.join(col) for col in merged.columns.values]
+        # return merged
 
     def _generate_features(self) -> pd.DataFrame:
         if self.realtime_data.empty:
             return pd.DataFrame()
-        cleaned = self.realtime_data.ffill().dropna()
+        cleaned = self.realtime_data.ffill().dropna(how='all')
+
         cleaned['HSI_ret_5s'] = cleaned['current_HSI'].pct_change(5)
         cleaned['HSFI_premium'] = (cleaned['current_HSFI'] - cleaned['current_HSI']) / cleaned['current_HSI']
         cleaned['volume_ratio'] = cleaned['turnover_HSI'] / self.historical_stats.get('turnover_HSI_avg', 1e6)
@@ -100,20 +115,22 @@ class MarketAnalyzer:
         self.config = config
         self.scaler = StandardScaler()
         self.model = LinearRegression()
-        self.processor = DataProcessor(config)
 
-    def analyze(self, data: pd.DataFrame) -> dict:
+    def analyze(self, data: pd.DataFrame, processor: DataProcessor) -> dict:
         analysis = {}
         # 计算波动率Z-score
 
-        avg = self.processor.historical_stats.get('volatility_avg', 0)
-        std = self.processor.historical_stats.get('volatility_std', 1e-6)
-        current_vhsi = data['current_VHSI'].iloc[-1]
-        analysis['volatility_zscore'] = (current_vhsi - avg) / std
+        avg = processor.historical_stats.get('volatility_avg', 0)
+        std = processor.historical_stats.get('volatility_std', 1)
+        current_vhsi = data['current_VHSI'].iloc[-1] if len(data) > 0 else 0
+        if avg > 0:
+            analysis['volatility_zscore'] = (current_vhsi - avg) / std
+        else:
+            analysis['volatility_zscore'] = self.config.risk_params['default_value']
 
-        analysis['correlation'] = data['current_HSI'].rolling(30).corr(data['current_HSCAT100']).iloc[-1]
-        analysis['futures_trend'] = data['HSFI_premium'].diff(30).iloc[-1]
-        analysis['volume_ratio'] = data['volume_ratio'].iloc[-1]
+        analysis['correlation'] = data['current_HSI'].rolling(30).corr(data['current_HSCAT100']).iloc[-1] if len(data) > 30 else 0
+        analysis['futures_trend'] = data['HSFI_premium'].diff(30).iloc[-1] if len(data) > 30 else 0
+        analysis['volume_ratio'] = data['volume_ratio'].iloc[-1] if len(data) > 0 else 0
         return analysis
 
     def predict_price(self, data: pd.DataFrame) -> float:
@@ -185,7 +202,7 @@ class TradingEngine:
 
     def process_realtime_data(self, realtime_data: List[MarketData]) -> TradingSignal:
         processed_data = self.processor.add_realtime_data(realtime_data)
-        analysis = self.analyzer.analyze(processed_data)
+        analysis = self.analyzer.analyze(processed_data, self.processor)
         pred_price = self.analyzer.predict_price(processed_data)
         return self.strategy.generate_signal(analysis, pred_price)
 
@@ -246,8 +263,8 @@ class TestTradingSystem(unittest.TestCase):
         base_time = datetime(2023, 5, 22, 9, 30)
         data = []
         real_data = []
-        # for i in range(300):  # 10分钟数据
-        for i in range(2):
+        for i in range(300):  # 10分钟数据
+        # for i in range(2):
             # HSI数据（每2秒）
             data.append(MarketData(
                 symbol="HSI",
@@ -315,19 +332,82 @@ class TestTradingSystem(unittest.TestCase):
         for chunk in test_data:
             signal = engine.process_realtime_data(chunk)
             signals.append(signal)
-
-        # for i in range(0, len(test_data), 1):
-        #     chunk = test_data[i:i+1]
-        #
-        #     print("========chunk========")
-        #     print(chunk)
-        #     # signal = engine.process_realtime_data(chunk)
-        #     # signals.append(signal)
-
         # 验证最后10个信号
         last_actions = [s.action for s in signals[-10:]]
         self.assertIn("SELL", last_actions)
         self.assertTrue(any("常规渐进卖出" in s.rationale for s in signals))
 
+    def test_high_volatility_scenario(self):
+        """测试波动率超过阈值时全仓卖出"""
+        engine = TradingEngine(self.config, self.historical_data)
+        test_data = self._generate_realtime_data(
+            vhsi_value=55.0,  # Z-score = (35-25)/3.16 ≈ 3.16 > 3.0
+            hsi=20000,
+            hscat=20000
+        )
+
+        # 处理前30秒数据即应触发
+        signals = []
+        for chunk in test_data:
+            signal = engine.process_realtime_data(chunk)
+            signals.append(signal)
+
+        for item in signals[-1:]:
+            signal = item
+            self.assertEqual(signal.action, "SELL")
+            self.assertEqual(signal.quantity, 100)
+            self.assertIn("波动率过高", signal.rationale)
+#
+    # def test_correlation_breakdown(self):
+    #     """测试跨市场相关性破裂时部分卖出"""
+    #     engine = TradingEngine(self.config, self.historical_data)
+    #     # 生成负相关数据
+    #     test_data = self._generate_realtime_data(
+    #         hsi=20000,
+    #         hscat=15000  # 故意制造低相关性
+    #     )
+    #
+    #     # 处理足够数据以计算滚动相关性
+    #     signal = None
+    #     # for i in range(0, 300, 30):
+    #     #     chunk = test_data[i:i + 30]
+    #     #     signal = engine.process_realtime_data(chunk)
+    #
+    #     signals = []
+    #     for chunk in test_data:
+    #         signal = engine.process_realtime_data(chunk)
+    #         signals.append(signal)
+    #
+    #     self.assertEqual(signal.action, "SELL")
+    #     self.assertEqual(signal.quantity, 50)  # 卖出50%
+    #     self.assertIn("跨市场相关性破裂", signal.rationale)
+#
+#     def test_futures_trend_scenario(self):
+#         """测试期货溢价上涨趋势时持仓"""
+#         engine = TradingEngine(self.config, self.base_historical_data)
+#         test_data = self._generate_realtime_data(
+#             hsfi_premium=50.0,  # 持续溢价
+#             volume_ratio=1.5  # 成交量放大
+#         )
+#
+#         # 处理足够数据以计算趋势
+#         signals = []
+#         for i in range(0, 200, 30):
+#             chunk = test_data[i:i + 30]
+#             signals.append(engine.process_realtime_data(chunk))
+#
+#         last_signal = signals[-1]
+#         self.assertEqual(last_signal.action, "HOLD")
+#         self.assertIn("上涨趋势确认", last_signal.rationale)
+#
+#     def test_minimal_data_scenario(self):
+#         """测试数据不足时的鲁棒性处理"""
+#         engine = TradingEngine(self.config, self.base_historical_data)
+#         # 仅提供少量初始数据
+#         test_data = self._generate_realtime_data()[:5]  # 5条数据
+#
+#         signal = engine.process_realtime_data(test_data)
+#         self.assertIsInstance(signal, TradingSignal)
+#         self.assertIn("常规渐进卖出", signal.rationale)  # 应回退到默认策略
 if __name__ == "__main__":
     unittest.main(argv=[''], exit=False)
