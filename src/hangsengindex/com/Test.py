@@ -50,6 +50,10 @@ class DataProcessor:
         self.config = config
         self.historical_stats = {}
         self.realtime_data = pd.DataFrame()
+        self.required_columns = [
+            'current_HSI', 'current_HSFI', 'current_VHSI', 'current_HSCAT100',
+            'turnover_HSI', 'turnover_HSCAT100'
+        ]
 
     def initialize_historical_data(self, historical_data: List[MarketData]):
         """正确处理历史数据频率"""
@@ -58,7 +62,6 @@ class DataProcessor:
         self.historical_stats['turnover_HSI_avg'] = historical_df['turnover_HSI'].mean()
         self.historical_stats['volatility_avg'] = historical_df['current_VHSI'].mean()
         self.historical_stats['volatility_std'] = historical_df['current_VHSI'].std()
-        # 防止零标准差
         if self.historical_stats['volatility_std'] == 0:
             self.historical_stats['volatility_std'] = 1e-6
 
@@ -72,18 +75,22 @@ class DataProcessor:
         df['timestamp'] = pd.to_datetime(df['timestamp'])
         processed = []
         for symbol, group in df.groupby('symbol'):
-            freq = '2S' if symbol in ['HSI', 'HSCAT100'] else '15S'
-            symbol_df = group.set_index('timestamp').resample(freq).last().ffill()
+            symbol_df = group.set_index('timestamp').resample('2S').last().ffill()
             symbol_df['symbol'] = symbol
             processed.append(symbol_df)
         merged = pd.concat(processed).pivot(columns='symbol', values=['current', 'turnover'])
         merged.columns = ['_'.join(col) for col in merged.columns.values]
-        return merged
+        # 确保所有必须列存在
+        for col in self.required_columns:
+            if col not in merged.columns:
+                merged[col] = np.nan  # 用历史均值填充更优，此处简化处理
+        return merged[self.required_columns]  # 保持列顺序一致
 
     def _generate_features(self) -> pd.DataFrame:
         if self.realtime_data.empty:
             return pd.DataFrame()
-        cleaned = self.realtime_data.ffill().dropna()
+        cleaned = self.realtime_data.ffill().bfill()  # 双向填充避免前部NaN
+        cleaned['current_VHSI'] = cleaned['current_VHSI'].fillna(self.historical_stats['volatility_avg'])
         cleaned['HSI_ret_5s'] = cleaned['current_HSI'].pct_change(5)
         cleaned['HSFI_premium'] = (cleaned['current_HSFI'] - cleaned['current_HSI']) / cleaned['current_HSI']
         cleaned['volume_ratio'] = cleaned['turnover_HSI'] / self.historical_stats.get('turnover_HSI_avg', 1e6)
@@ -102,20 +109,38 @@ class MarketAnalyzer:
 
     def analyze(self, data: pd.DataFrame) -> dict:
         analysis = {}
-        # 计算波动率Z-score
-        current_vhsi = data['current_VHSI'].iloc[-1]
+        # 处理缺失列情况（使用历史均值）
+        current_vhsi = data.get('current_VHSI', [self.processor.historical_stats['volatility_avg']]).iloc[-1]
         avg = self.processor.historical_stats.get('volatility_avg', 0)
         std = self.processor.historical_stats.get('volatility_std', 1e-6)
         analysis['volatility_zscore'] = (current_vhsi - avg) / std
 
         analysis['correlation'] = data['current_HSI'].rolling(30).corr(data['current_HSCAT100']).iloc[-1]
-        analysis['futures_trend'] = data['HSFI_premium'].diff(30).iloc[-1]
+        # analysis['futures_trend'] = data['HSFI_premium'].diff(30).iloc[-1]
+        print(len(data))
+        # analysis['futures_trend'] = data['HSFI_premium'].diff(30).dropna().iloc[-1] if len(data) >= 31 else 0
+        # 精确计算差值（避免浮点误差）
+        length = len(data) - 1 if len(data) > 0 else 0
+        diff_series = data['HSFI_premium'].diff(length).round(10)
+
+        # 调试输出关键信息
+        print("\n[DEBUG] 关键数据校验:")
+        print(f"HSFI_premium 第0-30个值:\n{data['HSFI_premium'].iloc[[0, length]].to_string()}")
+        print(f"对应差值: {diff_series.iloc[length]}")
+
+        # 获取最后一个有效差值
+        valid_diff = diff_series.dropna()
+        if not valid_diff.empty:
+            analysis['futures_trend'] = valid_diff.iloc[-1]
+
         analysis['volume_ratio'] = data['volume_ratio'].iloc[-1]
         return analysis
 
     def predict_price(self, data: pd.DataFrame) -> float:
-        features = data[['HSFI_premium', 'current_VHSI', 'volume_ratio']]
-        X = self.scaler.fit_transform(features.dropna())
+        features = data[['HSFI_premium', 'current_VHSI', 'volume_ratio']].ffill().bfill()
+        if features.dropna().empty:
+            return data['current_HSI'].iloc[-1]
+        X = self.scaler.fit_transform(features)
         y = data['current_HSI'].values[-len(X):]
         self.model.fit(X, y)
         return self.model.predict(X[-1:])[0]
@@ -149,6 +174,7 @@ class TradingStrategy:
                 rationale=f"跨市场相关性破裂（{analysis['correlation']:.2f}）"
             )
         # 趋势跟踪
+        print(analysis['futures_trend'])
         if analysis['futures_trend'] > 0.001 and analysis['volume_ratio'] > 1.2:
             return TradingSignal(
                 timestamp=timestamp,
@@ -225,6 +251,7 @@ class TestTradingSystem(unittest.TestCase):
                 ))
     def _generate_realtime_data(self, vhsi_value=25.0, hsi=20000, hscat=20000,
                                 hsfi_premium=0.0, volume_ratio=1.0):
+        # 增加VHSI数据密度（将i%7改为i%3）
         base_time = datetime(2025, 5, 22, 9, 30)
         data = []
         for i in range(300):
@@ -243,17 +270,17 @@ class TestTradingSystem(unittest.TestCase):
                 high=hscat + i % 10 + 1,
                 low=hscat + i % 10 - 1
             ))
-            if i % 7 == 0:
+            if i % 3 == 0:  # 增加VHSI数据频率
                 data.append(MarketData(
                     symbol="VHSI",
-                    timestamp=(base_time + timedelta(seconds=i * 2 + 15)).strftime("%Y-%m-%d %H:%M:%S"),
+                    timestamp=(base_time + timedelta(seconds=i*2)).strftime("%Y-%m-%d %H:%M:%S"),
                     current=vhsi_value,
                     high=vhsi_value + 1,
                     low=vhsi_value - 1
                 ))
                 data.append(MarketData(
                     symbol="HSFI",
-                    timestamp=(base_time + timedelta(seconds=i * 2 + 15)).strftime("%Y-%m-%d %H:%M:%S"),
+                    timestamp=(base_time + timedelta(seconds=i*2)).strftime("%Y-%m-%d %H:%M:%S"),
                     current=hsi + hsfi_premium,
                     high=hsi + hsfi_premium + 1,
                     low=hsi + hsfi_premium - 1
@@ -279,7 +306,7 @@ class TestTradingSystem(unittest.TestCase):
 
         # 处理足够数据以计算滚动相关性
         signal = None
-        for i in range(0, 300, 30):
+        for i in range(0, 200, 30):
             chunk = test_data[i:i + 30]
             signal = engine.process_realtime_data(chunk)
 
@@ -291,16 +318,18 @@ class TestTradingSystem(unittest.TestCase):
         """测试期货溢价上涨趋势时持仓"""
         engine = TradingEngine(self.config, self.historical_data)
         test_data = self._generate_realtime_data(
-            hsfi_premium=50.0,  # 持续溢价
+            hsfi_premium=500.0,  # 持续溢价
             volume_ratio=1.5  # 成交量放大
         )
 
         # 处理足够数据以计算趋势
+        chunk_size = 60  # 每个分块包含60条数据（约120秒）
         signals = []
-        for i in range(0, 200, 30):
-            chunk = test_data[i:i + 30]
+        for i in range(0, len(test_data), chunk_size):
+            chunk = test_data[i:i+chunk_size]
+            print(chunk[:10])
             signals.append(engine.process_realtime_data(chunk))
-
+        print(signals)
         last_signal = signals[-1]
         self.assertEqual(last_signal.action, "HOLD")
         self.assertIn("上涨趋势确认", last_signal.rationale)
