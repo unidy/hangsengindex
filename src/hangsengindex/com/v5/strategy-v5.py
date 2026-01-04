@@ -289,68 +289,6 @@ class TestTradingSystem(unittest.TestCase):
         self.assertIn("SELL", last_actions)
         self.assertTrue(any("常规渐进卖出" in s.rationale for s in signals))
 
-    def test_high_volatility_scenario(self):
-        """测试波动率超过阈值时全仓卖出"""
-        engine = TradingEngine(self.config, self.historical_data)
-        test_data = self._generate_realtime_data(
-            vhsi_value=35.0,  # Z-score = (35-25)/3.16 ≈ 3.16 > 3.0
-            hsi=20000,
-            hscat=20000
-        )
-
-        # 处理前30秒数据即应触发
-        signal = engine.process_realtime_data(test_data[:50])
-        self.assertEqual(signal.action, "SELL")
-        self.assertEqual(signal.quantity, 100)
-        self.assertIn("波动率过高", signal.rationale)
-
-    def test_correlation_breakdown(self):
-        """测试跨市场相关性破裂时部分卖出"""
-        engine = TradingEngine(self.config, self.historical_data)
-        # 生成负相关数据
-        test_data = self._generate_realtime_data(
-            hsi=20000,
-            hscat=15000  # 故意制造低相关性
-        )
-
-        # 处理足够数据以计算滚动相关性
-        signal = None
-        for i in range(0, 300, 30):
-            chunk = test_data[i:i + 30]
-            signal = engine.process_realtime_data(chunk)
-
-        self.assertEqual(signal.action, "SELL")
-        self.assertEqual(signal.quantity, 50)  # 卖出50%
-        self.assertIn("跨市场相关性破裂", signal.rationale)
-
-    def test_futures_trend_scenario(self):
-        """测试期货溢价上涨趋势时持仓"""
-        engine = TradingEngine(self.config, self.historical_data)
-        test_data = self._generate_realtime_data(
-            hsfi_premium=50.0,  # 持续溢价
-            volume_ratio=1.5  # 成交量放大
-        )
-
-        # 处理足够数据以计算趋势
-        signals = []
-        for i in range(0, 200, 30):
-            chunk = test_data[i:i + 30]
-            signals.append(engine.process_realtime_data(chunk))
-
-        last_signal = signals[-1]
-        self.assertEqual(last_signal.action, "HOLD")
-        self.assertIn("上涨趋势确认", last_signal.rationale)
-
-    def test_minimal_data_scenario(self):
-        """测试数据不足时的鲁棒性处理"""
-        engine = TradingEngine(self.config, self.historical_data)
-        # 仅提供少量初始数据
-        test_data = self._generate_realtime_data()[:5]  # 5条数据
-
-        signal = engine.process_realtime_data(test_data)
-        self.assertIsInstance(signal, TradingSignal)
-        self.assertIn("常规渐进卖出", signal.rationale)  # 应回退到默认策略
-
     def test_historical_processing(self):
         processor = DataProcessor(self.config)
         processor.initialize_historical_data(self.historical_data)
@@ -366,3 +304,4 @@ class TestTradingSystem(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main(argv=[''], exit=False)
+

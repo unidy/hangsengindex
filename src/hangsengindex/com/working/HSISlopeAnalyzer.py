@@ -38,6 +38,7 @@ class HSISlopeAnalyzer:
         # 使用普通最小二乘法进行线性回归
         x = np.arange(len(self.prices))
         X = sm.add_constant(x)  # 添加常数项
+
         model = sm.OLS(self.prices, X).fit()
         slope = model.params[1]  # 获取斜率参数
 
