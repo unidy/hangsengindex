@@ -191,6 +191,7 @@ class TradingStrategy:
         self.q_table = np.random.uniform(
             low=-1, high=1,
             size=(state_dim, action_dim)
+        )
         self.alpha = 0.1
         self.gamma = 0.9
 
